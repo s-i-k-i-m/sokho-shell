@@ -1,0 +1,8 @@
+[package]
+name = "sokho-shell"
+version = "0.3.0"
+edition = "2024"
+
+[dependencies]
+dirs = "6"
+rustyline = "17"
