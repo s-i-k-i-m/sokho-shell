@@ -1,116 +1,119 @@
-mod commands;
-mod completion;
+//! Sokho Shell — Personal custom terminal shell written in Rust.
+
+mod builtins;
+mod completer;
+mod config;
 mod executor;
-mod expand;
-mod history;
+mod git_info;
+mod icons;
+mod line_editor;
 mod parser;
-mod terminal;
+mod prompt;
+mod theme;
+mod win32;
 
-use rustyline::error::ReadlineError;
-use rustyline::history::{History, SearchDirection};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-use commands::CommandResult;
-use completion::{SokhoEditor, SokhoHelper};
+use builtins::{APP_NAME, VERSION};
+use config::SokhoConfig;
+use executor::ShellExecutor;
+use line_editor::{LineEditor, ReadResult};
+use prompt::{print_banner, shorten_path};
+use win32::{configure_console, install_ctrl_c_guard};
 
-fn main() {
-    terminal::banner();
-
-    let mut editor: SokhoEditor = match SokhoEditor::new() {
-        Ok(editor) => editor,
-        Err(error) => {
-            eprintln!("Editor initialization failed: {error}");
-            return;
-        }
-    };
-
-    editor.set_helper(Some(SokhoHelper));
-
-    history::load(&mut editor);
-
-    let mut exit_code = 0;
-
-    loop {
-        terminal::prompt_header();
-
-        let prompt = terminal::prompt();
-
-        let input = match editor.readline(&prompt) {
-            Ok(input) => input,
-
-            Err(ReadlineError::Interrupted) => {
-                println!("\n[ SOKHO ] Input interrupted");
-                continue;
-            }
-
-            Err(ReadlineError::Eof) => {
-                println!("\n[ SOKHO ] Session terminated");
-                break;
-            }
-
-            Err(error) => {
-                eprintln!("Input Error: {error}");
-                break;
-            }
-        };
-
-        let input = input.trim();
-
-        if input.is_empty() {
-            continue;
-        }
-
-        let _ = editor.add_history_entry(input);
-
-        let args = match parser::parse(input) {
-            Ok(args) => args,
-            Err(error) => {
-                eprintln!("[ PARSER ERROR ] {error}");
-                continue;
-            }
-        };
-
-        if args.is_empty() {
-            continue;
-        }
-
-        if args[0].eq_ignore_ascii_case("history") {
-            print_history(&editor, &args);
-            continue;
-        }
-
-        match commands::execute(&args) {
-            Some(CommandResult::Continue) => continue,
-
-            Some(CommandResult::Exit(code)) => {
-                exit_code = code;
-                break;
-            }
-
-            None => {
-                executor::execute_external(&args);
-            }
-        }
-    }
-
-    history::save(&mut editor);
-
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
+fn set_terminal_title(cwd: &std::path::Path) {
+    let title = format!("\x1b]0;{} — {}\x07", APP_NAME, shorten_path(cwd));
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(title.as_bytes());
+    let _ = out.flush();
 }
 
-fn print_history(editor: &SokhoEditor, args: &[String]) {
-    let limit = args.get(1).and_then(|value| value.parse::<usize>().ok());
-    let total = editor.history().len();
+fn print_usage() {
+    println!(
+        "{} v{}\n\nUsage:\n  sokho [OPTIONS]\n\nOptions:\n  -c, --command <CMD>   Execute a command string and exit\n      --no-banner       Hide startup banner in interactive mode\n  -v, --version         Print version information\n  -h, --help            Print help",
+        APP_NAME, VERSION
+    );
+}
 
-    let start = match limit {
-        Some(count) => total.saturating_sub(count),
-        None => 0,
-    };
+fn main() -> ExitCode {
+    configure_console();
+    install_ctrl_c_guard();
 
-    for index in start..total {
-        if let Ok(Some(found)) = editor.history().get(index, SearchDirection::Forward) {
-            println!("{:>5}  {}", index + 1, found.entry);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut command_arg: Option<String> = None;
+    let mut show_banner = true;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-v" | "--version" => {
+                println!("{} {}", APP_NAME, VERSION);
+                return ExitCode::SUCCESS;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            "--no-banner" => {
+                show_banner = false;
+                i += 1;
+            }
+            "-c" | "--command" => {
+                if i + 1 >= args.len() {
+                    eprintln!("sokho: option '{}' requires a command argument", args[i]);
+                    return ExitCode::from(2);
+                }
+                command_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                eprintln!("sokho: unknown option '{}'", other);
+                return ExitCode::from(2);
+            }
         }
     }
+
+    let mut config = SokhoConfig::load(None);
+    if let Some(cmd) = command_arg {
+        let mut executor = ShellExecutor::new(config);
+        let code = executor.execute_line(&cmd);
+        return ExitCode::from((code & 0xFF) as u8);
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        config.record_visit(&cwd);
+    }
+    if show_banner {
+        print_banner(&config);
+    }
+
+    let mut executor = ShellExecutor::new(config);
+    let mut editor = LineEditor::new();
+
+    while !executor.should_exit {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        set_terminal_title(&cwd);
+
+        match editor.read_line(&executor.config, executor.last_exit, executor.last_duration_ms) {
+            Ok(ReadResult::Line(line)) => {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    executor.config.append_history(trimmed);
+                    executor.execute_line(trimmed);
+                }
+            }
+            Ok(ReadResult::GoParent) => {
+                executor.execute_line("cd ..");
+            }
+            Ok(ReadResult::Eof) => break,
+            Err(err) => {
+                eprintln!("sokho: console input error: {}", err);
+                break;
+            }
+        }
+    }
+
+    ExitCode::from((executor.exit_code & 0xFF) as u8)
 }

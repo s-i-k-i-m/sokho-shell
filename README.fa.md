@@ -1,91 +1,24 @@
-<div align="center">
-
-# 🐚 شل سوخو
-
-**یک شل کوچک، سریع و از صفر نوشته‌شده با Rust.**
-
-[![Rust](https://img.shields.io/badge/Rust-2024-ed6b3a?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4c8eda)](#-ساخت-و-اجرا)
-[![Version](https://img.shields.io/badge/version-0.3.0-2ea043)](#)
-
 [English](README.md) · [فارسی](README.fa.md)
 
-</div>
+# 🐚 شل سوخو (Sokho Shell v1.0)
 
----
+یک شل ترمینال ویندوزی اختصاصی نوشته‌شده با زبان **Rust** و **صفر وابستگی خارجی** (فقط `std` و Win32 Console/System FFI) که به یک فایل باینری واحد (`sokho.exe`) کامپایل می‌شود.
 
-**Sokho Shell** یک شل تعاملی دست‌نویس است — نه `bash`، نه `sh`، نه هیچ جادوی آماده‌ای.
-خودش ورودی را پارس می‌کند، دستورات داخلی خودش را دارد، تاریخچه را ذخیره می‌کند،
-تکمیل با Tab دارد و برای برنامه‌های خارجی به سیستم‌عامل تکیه می‌کند.
-آن‌قدر کوچک است که یک‌نشسته بخوانی‌اش، و آن‌قدر محکم که هر روز استفاده کنی.
+## اجرای سریع
 
-## ✨ امکانات
+- **Windows Terminal:** اجرای `SokhoTerminal.cmd` برای باز کردن مستقیم شل در Windows Terminal یا اجرای `target\release\sokho.exe` / `sokho.cmd`.
+- **اجرای غیرتعاملی (CLI):** `target\release\sokho.exe -c "<command>"`
 
-| | امکان | توضیح |
-|---|---|---|
-| 🧠 | **پارسر اختصاصی** | پشتیبانی از کوتیشن، escape و فاصله‌ها — بدون `sh -c` |
-| ⚡ | **۱۴ دستور داخلی** | `cd`، `dir`، `cat`، `echo`، `env`، `set`، `history` و… |
-| 🎨 | **رابط رنگی** | بنر ASCII، پرامپت استایل‌دار و پیام خطای تمیز |
-| 📜 | **تاریخچهٔ ماندگار** | ذخیره روی دیسک و مرور با `history [n]` |
-| ⇥ | **تکمیل با Tab** | تکمیل دستور و مسیر با `rustyline` |
-| 🏠 | **بازکردن `~`** | `~`، `cd -`، مسیرهای داخل کوتیشن و فلگ `-a` |
-| 🔌 | **دستورات خارجی** | هر چیزی که داخلی نباشد به سیستم‌عامل سپرده می‌شود |
-| 📦 | **فقط ۲ وابستگی** | `rustyline` و `dirs` |
+## قابلیت‌های کلیدی
 
-## 🚀 ساخت و اجرا
+- **پرامپت و تم‌های زنده:** تغییر آنی تم بین `catppuccin-mocha`، `tokyo-night`، `dracula` و `gruvbox-dark` به‌همراه حالت `powerline` یا `minimal` از طریق دستور `theme`.
+- **ویرایشگر خط تعاملی Win32 (`src/line_editor.rs`):** هایلایت زندهٔ سینتکس دستورها و آرگومان‌ها، پیشنهاد خودکار بر اساس تاریخچه به سبک Fish (`→` یا `End`)، جست‌وجوی معکوس با `Ctrl+R`، تکمیل خودکار با `Tab` / `Shift+Tab` و کلیدهای میانبر استاندارد.
+- **دستورات داخلی (`src/builtins.rs`):** `ls` / `ll` / `la`، `tree`، `cat` (با هایلایت کد و `-n`)، `head`، `tail`، `grep`، `find`، `cd` / `..` / `...` / `z` (پرش هوشمند frecency)، `mkcd`، `mkdir`، `touch`، `cp`، `mv`، `rm`، `which`، `env` / `export` / `unset`، `alias` / `unalias`، `history`، `theme`، `sysinfo` (`neofetch`)، `ps`، `reload`، `clear`، `help`، `exit`.
+- **موتور اجرا (`src/executor.rs`):** پایپ‌های بومی (`|`)، ریدایرکت‌ها (`>`، `>>`، `<`، `2>`، `2>>`، `2>&1`)، زنجیرهٔ منطقی (`&&`، `||`، `;`)، بسط متغیرها (`$VAR`، `${VAR}`، `$env:VAR`، `%VAR%`، `$?`، `$PWD`)، گلابینگ، `auto-cd` و واگذاری خودکار cmdletهای PowerShell (`Verb-Noun`).
 
-```bash
-git clone https://github.com/<you>/sokho-shell.git
-cd sokho-shell
+## ساخت و تست
 
-cargo run --release        # یا: cargo build --release
+```powershell
+cargo test
+cargo build --release
 ```
-
-خروجی در `target/release/sokho-shell` ساخته می‌شود (روی ویندوز: `sokho-shell.exe`).
-
-## 🧰 دستورات داخلی
-
-| دستور | نام مستعار | نحوهٔ استفاده |
-|---|---|---|
-| `help` | `?` | `help` — فهرست همهٔ دستورات |
-| `clear` | `cls` | `clear` — پاک‌کردن صفحه |
-| `pwd` | | `pwd` — نمایش مسیر جاری |
-| `cd` | `chdir` | `cd [path]` — با پشتیبانی از `~` و `cd -` |
-| `dir` | `ls` | `dir [-a] [path]` — فهرست پوشه |
-| `cat` | `type` | `cat <file>...` — چاپ محتوای فایل |
-| `echo` | | `echo [-n] [-e] [text]` — با `-e` کاراکترهای `\n`، `\t` و `\\` فعال می‌شوند |
-| `whoami` | | `whoami` — کاربر جاری |
-| `env` | | `env [filter]` — متغیرهای محیطی |
-| `set` | | `set [NAME=VALUE]` — تعریف متغیر |
-| `unset` | | `unset <NAME>` — حذف متغیر |
-| `history` | | `history [n]` — n مورد آخر تاریخچه |
-| `ver` | | `ver` — نسخه |
-| `exit` | | `exit [code]` — خروج از شل |
-
-## 🗂 ساختار پروژه
-
-```
-sokho-shell/
-├── src/
-│   ├── main.rs        # حلقهٔ اصلی REPL
-│   ├── parser.rs      # توکن‌سازی: کوتیشن، escape، جداسازی
-│   ├── commands.rs    # دستورات داخلی و جدول راهنما
-│   ├── completion.rs  # ادیتور و تکمیل‌کنندهٔ rustyline
-│   ├── history.rs     # ذخیره/بازیابی تاریخچه
-│   ├── expand.rs      # بازکردن ~ و متغیرها
-│   ├── executor.rs    # اجرای پروسهٔ خارجی
-│   └── terminal.rs    # بنر، پرامپت و رنگ‌ها
-└── Cargo.toml
-```
-
-## 🗺 نقشهٔ راه
-
-- [ ] لوله‌ها (`|`) و ریدایرکت (`>`، `>>`)
-- [ ] نام‌های مستعار و فایل کانفیگ شروع
-- [ ] بازکردن glob (`*.rs`)
-- [ ] جانشینی دستور (`$(...)`)
-- [ ] تکمیل فلگ‌های دستورات داخلی
-
-## 📄 مجوز
-
-هنوز فایل مجوز ندارد — قبل از انتشار یکی اضافه کن (MIT یا Apache-2.0 انتخاب‌های خوبی هستند).
