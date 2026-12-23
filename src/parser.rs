@@ -43,6 +43,7 @@ pub struct Redirect {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandCall {
+    pub env_overrides: Vec<(String, String)>,
     pub argv: Vec<String>,
     pub redirects: Vec<Redirect>,
 }
@@ -58,7 +59,66 @@ pub struct ChainStage {
     pub spans: Vec<TokenSpan>,
 }
 
-/// Tokenize input into word and operator spans.
+fn scan_cmd_subst(line: &str, bytes: &[u8], start_after_dollar_paren: usize, strict: bool) -> Result<usize, String> {
+    let n = bytes.len();
+    let mut i = start_after_dollar_paren;
+    let mut depth = 1usize;
+
+    while i < n && depth > 0 {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < n && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= n {
+                    if strict {
+                        return Err("Unclosed single quote (') inside $(...).".to_string());
+                    }
+                    return Ok(n);
+                }
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < n {
+                    if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'"' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'(' {
+                        i = scan_cmd_subst(line, bytes, i + 2, strict)?;
+                    } else {
+                        let c = line[i..].chars().next().unwrap();
+                        i += c.len_utf8();
+                    }
+                }
+            }
+            b'$' if i + 1 < n && bytes[i + 1] == b'(' => {
+                depth += 1;
+                i += 2;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => {
+                let c = line[i..].chars().next().unwrap();
+                i += c.len_utf8();
+            }
+        }
+    }
+
+    if depth > 0 && strict {
+        return Err("Unclosed command substitution '$(...)'.".to_string());
+    }
+    Ok(i)
+}
 ///
 /// Windows backslashes stay literal everywhere except `\"` inside double quotes.
 pub fn lex_spans(line: &str, strict: bool) -> Result<Vec<TokenSpan>, String> {
@@ -79,7 +139,7 @@ pub fn lex_spans(line: &str, strict: bool) -> Result<Vec<TokenSpan>, String> {
             }
         }
 
-        if let Some(op) = OPERATORS.iter().find(|op| rest.starts_with(**op)) {
+        if let Some(op) = OPERATORS.iter().find(|op| rest.starts_with(*op)) {
             spans.push(TokenSpan {
                 kind: SpanKind::Op,
                 raw: (*op).to_string(),
@@ -139,6 +199,10 @@ pub fn lex_spans(line: &str, strict: bool) -> Result<Vec<TokenSpan>, String> {
                     if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'"' {
                         dq.push('"');
                         i += 2;
+                    } else if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'(' {
+                        let end = scan_cmd_subst(line, bytes, i + 2, strict)?;
+                        dq.push_str(&line[i..end]);
+                        i = end;
                     } else if bytes[i] == b'"' {
                         closed = true;
                         i += 1;
@@ -156,6 +220,10 @@ pub fn lex_spans(line: &str, strict: bool) -> Result<Vec<TokenSpan>, String> {
                     kind: PartKind::Double,
                     text: dq,
                 });
+            } else if ch == '$' && i + 1 < n && bytes[i + 1] == b'(' {
+                let end = scan_cmd_subst(line, bytes, i + 2, strict)?;
+                unquoted_buf.push_str(&line[i..end]);
+                i = end;
             } else {
                 unquoted_buf.push(ch);
                 i += ch.len_utf8();
@@ -205,8 +273,30 @@ fn is_ident_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-/// Expand `$VAR`, `${VAR}`, `$env:VAR`, `%VAR%`, `$?`, and `$PWD`.
+/// Check if `token` has the shape `KEY=VALUE` where `KEY` is a valid env identifier.
+pub fn is_env_assignment(token: &str) -> Option<(&str, &str)> {
+    let (key, val) = token.split_once('=')?;
+    let mut chars = key.chars();
+    let first = chars.next()?;
+    if !is_ident_start(first) || !chars.all(is_ident_char) {
+        return None;
+    }
+    Some((key, val))
+}
+
+pub type CmdSubstFn<'a> = &'a dyn Fn(&str) -> String;
+
+/// Expand `$(...)`, `$VAR`, `${VAR}`, `$env:VAR`, `%VAR%`, `$?`, and `$PWD`.
 pub fn expand_vars(text: &str, env: &BTreeMap<String, String>, last_exit: i32) -> String {
+    expand_vars_with(text, env, last_exit, None)
+}
+
+pub fn expand_vars_with(
+    text: &str,
+    env: &BTreeMap<String, String>,
+    last_exit: i32,
+    cmd_subst: Option<CmdSubstFn<'_>>,
+) -> String {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     let mut i = 0usize;
@@ -214,6 +304,19 @@ pub fn expand_vars(text: &str, env: &BTreeMap<String, String>, last_exit: i32) -
 
     while i < n {
         if chars[i] == '$' && i + 1 < n {
+            if chars[i + 1] == '(' {
+                let byte_start: usize = chars[..i + 2].iter().map(|c| c.len_utf8()).sum();
+                if let Ok(byte_end) = scan_cmd_subst(text, text.as_bytes(), byte_start, false) {
+                    let inner = &text[byte_start..byte_end.saturating_sub(1)];
+                    if let Some(cb) = cmd_subst {
+                        out.push_str(&cb(inner));
+                    } else {
+                        out.push_str(&text[byte_start - 2..byte_end]);
+                    }
+                    i = text[..byte_end].chars().count();
+                    continue;
+                }
+            }
             if chars[i + 1] == '?' {
                 out.push_str(&last_exit.to_string());
                 i += 2;
@@ -364,15 +467,26 @@ fn expand_simple_glob(pattern: &str) -> Vec<String> {
 }
 
 pub fn expand_word(parts: &[WordPart], env: &BTreeMap<String, String>, last_exit: i32) -> Vec<String> {
+    expand_word_with(parts, env, last_exit, None)
+}
+
+pub fn expand_word_with(
+    parts: &[WordPart],
+    env: &BTreeMap<String, String>,
+    last_exit: i32,
+    cmd_subst: Option<CmdSubstFn<'_>>,
+) -> Vec<String> {
     let mut joined = String::new();
     let mut has_unquoted_glob = false;
 
     for (idx, part) in parts.iter().enumerate() {
         match part.kind {
             PartKind::Single => joined.push_str(&part.text),
-            PartKind::Double => joined.push_str(&expand_vars(&part.text, env, last_exit)),
+            PartKind::Double => {
+                joined.push_str(&expand_vars_with(&part.text, env, last_exit, cmd_subst));
+            }
             PartKind::Unquoted => {
-                let mut exp = expand_vars(&part.text, env, last_exit);
+                let mut exp = expand_vars_with(&part.text, env, last_exit, cmd_subst);
                 if idx == 0 {
                     exp = expand_tilde(&exp);
                 }
@@ -471,26 +585,47 @@ pub fn parse_chain_stages(line: &str) -> Result<Vec<ChainStage>, String> {
     Ok(stages)
 }
 
+#[cfg(test)]
 pub fn build_pipeline(
     spans: &[TokenSpan],
     env: &BTreeMap<String, String>,
     aliases: &BTreeMap<String, String>,
     last_exit: i32,
 ) -> Result<Pipeline, String> {
+    build_pipeline_with(spans, env, aliases, last_exit, None)
+}
+
+pub fn build_pipeline_with(
+    spans: &[TokenSpan],
+    env: &BTreeMap<String, String>,
+    aliases: &BTreeMap<String, String>,
+    last_exit: i32,
+    cmd_subst: Option<CmdSubstFn<'_>>,
+) -> Result<Pipeline, String> {
     let mut cmds: Vec<CommandCall> = Vec::new();
+    let mut env_overrides: Vec<(String, String)> = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut redirects: Vec<Redirect> = Vec::new();
     let mut idx = 0usize;
 
-    let finalize = |words: &mut Vec<String>, redirects: &mut Vec<Redirect>, cmds: &mut Vec<CommandCall>| -> Result<(), String> {
-        if words.is_empty() && redirects.is_empty() {
+    let finalize = |env_ov: &mut Vec<(String, String)>,
+                    words: &mut Vec<String>,
+                    redirects: &mut Vec<Redirect>,
+                    cmds: &mut Vec<CommandCall>|
+     -> Result<(), String> {
+        if words.is_empty() && env_ov.is_empty() && redirects.is_empty() {
             return Err("Empty command before operator.".to_string());
         }
-        if words.is_empty() {
+        if words.is_empty() && !redirects.is_empty() {
             return Err("Missing command before redirection.".to_string());
         }
-        let resolved = resolve_aliases(std::mem::take(words), aliases, env, last_exit)?;
+        let resolved = if words.is_empty() {
+            Vec::new()
+        } else {
+            resolve_aliases(std::mem::take(words), aliases, env, last_exit)?
+        };
         cmds.push(CommandCall {
+            env_overrides: std::mem::take(env_ov),
             argv: resolved,
             redirects: std::mem::take(redirects),
         });
@@ -501,7 +636,17 @@ pub fn build_pipeline(
         let sp = &spans[idx];
         match &sp.kind {
             SpanKind::Word(parts) => {
-                words.extend(expand_word(parts, env, last_exit));
+                let starts_unquoted_assign = words.is_empty()
+                    && parts.first().is_some_and(|p| p.kind == PartKind::Unquoted && p.text.contains('='));
+                let expanded = expand_word_with(parts, env, last_exit, cmd_subst);
+                if starts_unquoted_assign && expanded.len() == 1 {
+                    if let Some((k, v)) = is_env_assignment(&expanded[0]) {
+                        env_overrides.push((k.to_string(), v.to_string()));
+                        idx += 1;
+                        continue;
+                    }
+                }
+                words.extend(expanded);
                 idx += 1;
             }
             SpanKind::Op => match sp.raw.as_str() {
@@ -519,7 +664,7 @@ pub fn build_pipeline(
                     let SpanKind::Word(parts) = &spans[idx + 1].kind else {
                         return Err(format!("Expected file path after '{}'.", sp.raw));
                     };
-                    let targets = expand_word(parts, env, last_exit);
+                    let targets = expand_word_with(parts, env, last_exit, cmd_subst);
                     if targets.len() != 1 {
                         return Err(format!("Ambiguous redirection target after '{}'.", sp.raw));
                     }
@@ -530,7 +675,7 @@ pub fn build_pipeline(
                     idx += 2;
                 }
                 "|" => {
-                    finalize(&mut words, &mut redirects, &mut cmds)?;
+                    finalize(&mut env_overrides, &mut words, &mut redirects, &mut cmds)?;
                     idx += 1;
                     if idx >= spans.len() {
                         return Err("Dangling pipe '|' at end of command.".to_string());
@@ -541,8 +686,8 @@ pub fn build_pipeline(
         }
     }
 
-    if !words.is_empty() || !redirects.is_empty() {
-        finalize(&mut words, &mut redirects, &mut cmds)?;
+    if !words.is_empty() || !env_overrides.is_empty() || !redirects.is_empty() {
+        finalize(&mut env_overrides, &mut words, &mut redirects, &mut cmds)?;
     }
 
     Ok(Pipeline { commands: cmds })
@@ -586,5 +731,22 @@ mod tests {
         assert!(build_pipeline(&pipe_stages[0].spans, &env, &aliases, 0).is_err());
         let redir_stages = parse_chain_stages("echo hi >").unwrap();
         assert!(build_pipeline(&redir_stages[0].spans, &env, &aliases, 0).is_err());
+    }
+
+    #[test]
+    fn parses_inline_env_and_cmd_substitution_spans() {
+        let env = BTreeMap::new();
+        let aliases = BTreeMap::new();
+        let stages = parse_chain_stages(r#"RUST_BACKTRACE=1 CC="gcc" cargo build && echo "$(echo hi)""#).unwrap();
+        assert_eq!(stages.len(), 2);
+        let p0 = build_pipeline(&stages[0].spans, &env, &aliases, 0).unwrap();
+        assert_eq!(
+            p0.commands[0].env_overrides,
+            vec![("RUST_BACKTRACE".into(), "1".into()), ("CC".into(), "gcc".into())]
+        );
+        assert_eq!(p0.commands[0].argv, vec!["cargo", "build"]);
+
+        let p1 = build_pipeline(&stages[1].spans, &env, &aliases, 0).unwrap();
+        assert_eq!(p1.commands[0].argv, vec!["echo", "$(echo hi)"]);
     }
 }

@@ -1,6 +1,7 @@
 //! Interactive pure-Rust Win32 line editor with highlighting, ghost suggestions,
 //! context-aware completion menu, and Ctrl+R reverse history search.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use crate::completer::{CompletionItem, SokhoCompleter};
@@ -26,17 +27,23 @@ impl LineEditor {
         }
     }
 
-    pub fn read_line(&mut self, cfg: &SokhoConfig, last_exit: i32, duration_ms: u128) -> io::Result<ReadResult> {
+    pub fn read_line(
+        &mut self,
+        cfg: &SokhoConfig,
+        env: &BTreeMap<String, String>,
+        last_exit: i32,
+        duration_ms: u128,
+    ) -> io::Result<ReadResult> {
         let _raw = RawInputGuard::enter()?;
 
-        if let Some(top) = render_top_line(cfg, last_exit, duration_ms) {
+        if let Some(top) = render_top_line(cfg, env, last_exit, duration_ms) {
             let mut out = io::stdout().lock();
             out.write_all(top.as_bytes())?;
             out.write_all(b"\r\n")?;
             out.flush()?;
         }
 
-        let (prefix, prefix_w) = render_input_prefix(cfg, last_exit);
+        let (prefix, prefix_w) = render_input_prefix(cfg, env, last_exit);
         let mut buf: Vec<char> = Vec::new();
         let mut cursor: usize = 0;
         let mut hist_idx: Option<usize> = None;
@@ -48,6 +55,7 @@ impl LineEditor {
 
         self.render_frame(
             cfg,
+            env,
             &prefix,
             prefix_w,
             &buf,
@@ -66,7 +74,7 @@ impl LineEditor {
                         if let Some(line) = best_reverse_match(&cfg.history, query).map(str::to_string) {
                             buf = line.chars().collect();
                         }
-                        self.finish_line(&prefix, &buf, cfg, prev_cursor_row, menu_items.len())?;
+                        self.finish_line(&prefix, &buf, cfg, env, prev_cursor_row, menu_items.len())?;
                         return Ok(ReadResult::Line(buf.into_iter().collect()));
                     }
                     KeyEvent::Esc | KeyEvent::Ctrl('c') | KeyEvent::Ctrl('g') => {
@@ -92,6 +100,7 @@ impl LineEditor {
                 }
                 self.render_frame(
                     cfg,
+                    env,
                     &prefix,
                     prefix_w,
                     &buf,
@@ -111,6 +120,7 @@ impl LineEditor {
                         menu_items.clear();
                         self.render_frame(
                             cfg,
+                            env,
                             &prefix,
                             prefix_w,
                             &buf,
@@ -122,13 +132,13 @@ impl LineEditor {
                         )?;
                         continue;
                     }
-                    self.finish_line(&prefix, &buf, cfg, prev_cursor_row, menu_items.len())?;
+                    self.finish_line(&prefix, &buf, cfg, env, prev_cursor_row, menu_items.len())?;
                     return Ok(ReadResult::Line(buf.into_iter().collect()));
                 }
                 KeyEvent::Ctrl('c') => {
                     buf.clear();
                     menu_items.clear();
-                    self.finish_line(&prefix, &buf, cfg, prev_cursor_row, 0)?;
+                    self.finish_line(&prefix, &buf, cfg, env, prev_cursor_row, 0)?;
                     return Ok(ReadResult::Line(String::new()));
                 }
                 KeyEvent::Ctrl('d') => {
@@ -143,7 +153,7 @@ impl LineEditor {
                     let mut out = io::stdout().lock();
                     out.write_all(b"\x1b[2J\x1b[H")?;
                     out.flush()?;
-                    if let Some(top) = render_top_line(cfg, last_exit, duration_ms) {
+                    if let Some(top) = render_top_line(cfg, env, last_exit, duration_ms) {
                         let mut out = io::stdout().lock();
                         out.write_all(top.as_bytes())?;
                         out.write_all(b"\r\n")?;
@@ -221,7 +231,7 @@ impl LineEditor {
                 KeyEvent::Tab => {
                     if menu_items.is_empty() {
                         let before: String = buf[..cursor].iter().collect();
-                        let items = self.completer.complete(cfg, &before);
+                        let items = self.completer.complete(cfg, env, &before);
                         if items.len() == 1 {
                             apply_completion(&mut buf, &mut cursor, &items[0]);
                         } else if items.len() > 1 {
@@ -302,6 +312,7 @@ impl LineEditor {
 
             self.render_frame(
                 cfg,
+                env,
                 &prefix,
                 prefix_w,
                 &buf,
@@ -318,6 +329,7 @@ impl LineEditor {
     fn render_frame(
         &self,
         cfg: &SokhoConfig,
+        env: &BTreeMap<String, String>,
         prefix: &str,
         prefix_w: usize,
         buf: &[char],
@@ -339,7 +351,7 @@ impl LineEditor {
         frame.push_str("\r\x1b[J");
 
         let line_str: String = buf.iter().collect();
-        let highlighted = highlight_line(cfg, &line_str);
+        let highlighted = highlight_line(cfg, env, &line_str);
         frame.push_str(prefix);
         frame.push_str(&highlighted);
 
@@ -415,6 +427,7 @@ impl LineEditor {
         prefix: &str,
         buf: &[char],
         cfg: &SokhoConfig,
+        env: &BTreeMap<String, String>,
         prev_cursor_row: usize,
         _menu_len: usize,
     ) -> io::Result<()> {
@@ -425,7 +438,7 @@ impl LineEditor {
         let line_str: String = buf.iter().collect();
         frame.push_str("\r\x1b[J");
         frame.push_str(prefix);
-        frame.push_str(&highlight_line(cfg, &line_str));
+        frame.push_str(&highlight_line(cfg, env, &line_str));
         frame.push_str(RESET);
         frame.push_str("\r\n");
         let mut out = io::stdout().lock();

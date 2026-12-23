@@ -1,11 +1,12 @@
 //! Prompt rendering, startup banner, and live syntax highlighting.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::builtins::{is_builtin, is_cmd_internal, is_powershell_cmdlet, which_executable, APP_NAME, VERSION};
 use crate::config::{clean_verbatim_path, home_dir, SokhoConfig};
 use crate::git_info::get_git_status;
-use crate::parser::{lex_spans, SpanKind};
+use crate::parser::{is_env_assignment, lex_spans, SpanKind};
 use crate::theme::{visible_width, ThemePalette, RESET};
 use crate::win32::{console_size, local_time_hm};
 
@@ -31,17 +32,17 @@ pub fn shorten_path(path: &Path) -> String {
     }
 }
 
-fn active_env_name() -> Option<String> {
-    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+fn active_env_name(env: &BTreeMap<String, String>) -> Option<String> {
+    if let Some(venv) = env.get("VIRTUAL_ENV") {
         if !venv.is_empty() {
-            return Path::new(&venv)
+            return Path::new(venv)
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string());
         }
     }
-    if let Ok(conda) = std::env::var("CONDA_DEFAULT_ENV") {
+    if let Some(conda) = env.get("CONDA_DEFAULT_ENV") {
         if !conda.is_empty() && conda != "base" {
-            return Some(conda);
+            return Some(conda.clone());
         }
     }
     None
@@ -59,7 +60,12 @@ fn format_duration(ms: u128) -> String {
 }
 
 /// Render the top Powerline bar (left segments + right-aligned status pill) if in `powerline` mode.
-pub fn render_top_line(cfg: &SokhoConfig, last_exit: i32, duration_ms: u128) -> Option<String> {
+pub fn render_top_line(
+    cfg: &SokhoConfig,
+    env: &BTreeMap<String, String>,
+    last_exit: i32,
+    duration_ms: u128,
+) -> Option<String> {
     if cfg.prompt_style == "minimal" {
         return None;
     }
@@ -68,9 +74,9 @@ pub fn render_top_line(cfg: &SokhoConfig, last_exit: i32, duration_ms: u128) -> 
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     let short_cwd = shorten_path(&cwd);
     let git = get_git_status(&cwd);
-    let env_name = active_env_name();
-    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "win".into());
+    let env_name = active_env_name(env);
+    let user = env.get("USERNAME").cloned().unwrap_or_else(|| "user".into());
+    let host = env.get("COMPUTERNAME").cloned().unwrap_or_else(|| "win".into());
 
     let mut segments: Vec<(crate::theme::Rgb, crate::theme::Rgb, String)> = vec![
         (pal.mauve, pal.crust, " 󱆃 sokho ".into()),
@@ -137,7 +143,11 @@ pub fn render_top_line(cfg: &SokhoConfig, last_exit: i32, duration_ms: u128) -> 
 }
 
 /// Render the input line prompt prefix (returns `(ansi_string, visible_cell_width)`).
-pub fn render_input_prefix(cfg: &SokhoConfig, last_exit: i32) -> (String, usize) {
+pub fn render_input_prefix(
+    cfg: &SokhoConfig,
+    env: &BTreeMap<String, String>,
+    last_exit: i32,
+) -> (String, usize) {
     let pal = cfg.palette();
     let arrow_col = if last_exit == 0 { pal.green } else { pal.red };
 
@@ -154,8 +164,8 @@ pub fn render_input_prefix(cfg: &SokhoConfig, last_exit: i32) -> (String, usize)
             let gcol = if g.is_dirty() { pal.peach } else { pal.green };
             s.push_str(&gcol.bold(&format!("  󰊢 {}{}", g.branch, dirty)));
         }
-        if let Some(env) = active_env_name() {
-            s.push_str(&pal.teal.paint(&format!("   {}", env)));
+        if let Some(env_name) = active_env_name(env) {
+            s.push_str(&pal.teal.paint(&format!("   {}", env_name)));
         }
         s.push_str(&arrow_col.bold(" ❯ "));
         let w = visible_width(&s);
@@ -167,7 +177,7 @@ pub fn render_input_prefix(cfg: &SokhoConfig, last_exit: i32) -> (String, usize)
     (s, w)
 }
 
-fn command_exists(cmd: &str, cfg: &SokhoConfig) -> bool {
+fn command_exists(cmd: &str, cfg: &SokhoConfig, env: &BTreeMap<String, String>) -> bool {
     if cfg.aliases.contains_key(cmd)
         || is_builtin(cmd)
         || is_powershell_cmdlet(cmd)
@@ -175,12 +185,11 @@ fn command_exists(cmd: &str, cfg: &SokhoConfig) -> bool {
     {
         return true;
     }
-    let path_env = std::env::var("PATH").unwrap_or_default();
-    which_executable(cmd, &path_env).is_some() || Path::new(cmd).exists()
+    which_executable(cmd, env).is_some() || Path::new(cmd).exists()
 }
 
 /// Apply live syntax highlighting to an unsubmitted command line.
-pub fn highlight_line(cfg: &SokhoConfig, line: &str) -> String {
+pub fn highlight_line(cfg: &SokhoConfig, env: &BTreeMap<String, String>, line: &str) -> String {
     let pal: &ThemePalette = cfg.palette();
     let Ok(spans) = lex_spans(line, false) else {
         return pal.text.paint(line);
@@ -202,9 +211,15 @@ pub fn highlight_line(cfg: &SokhoConfig, line: &str) -> String {
             SpanKind::Word(_) => {
                 let raw = &sp.raw;
                 if expect_cmd {
-                    let col = if command_exists(raw, cfg) { pal.lavender } else { pal.red };
-                    out.push_str(&col.bold(raw));
-                    expect_cmd = false;
+                    if let Some((k, v)) = is_env_assignment(raw) {
+                        out.push_str(&pal.yellow.paint(k));
+                        out.push_str(&pal.mauve.paint("="));
+                        out.push_str(&pal.green.paint(v));
+                    } else {
+                        let col = if command_exists(raw, cfg, env) { pal.lavender } else { pal.red };
+                        out.push_str(&col.bold(raw));
+                        expect_cmd = false;
+                    }
                 } else if raw.starts_with('\'') || raw.starts_with('"') {
                     out.push_str(&pal.green.paint(raw));
                 } else if raw.starts_with('-') && raw.len() > 1 {
@@ -273,17 +288,18 @@ mod tests {
     fn renders_prompts_and_highlights_safely() {
         let tmp = std::env::temp_dir().join(format!("sokho_prompt_test_{}", std::process::id()));
         let mut cfg = SokhoConfig::load(Some(tmp.clone()));
-        let top = render_top_line(&cfg, 0, 42).unwrap();
+        let env = BTreeMap::new();
+        let top = render_top_line(&cfg, &env, 0, 42).unwrap();
         assert!(top.contains("sokho"));
-        let (pref, pw) = render_input_prefix(&cfg, 0);
+        let (pref, pw) = render_input_prefix(&cfg, &env, 0);
         assert!(pw >= 3 && !pref.is_empty());
 
         cfg.set_prompt_style("minimal");
-        assert!(render_top_line(&cfg, 0, 10).is_none());
-        let (_, mpw) = render_input_prefix(&cfg, 1);
+        assert!(render_top_line(&cfg, &env, 0, 10).is_none());
+        let (_, mpw) = render_input_prefix(&cfg, &env, 1);
         assert!(mpw >= 3);
 
-        let hl = highlight_line(&cfg, "ls -la | grep \"unclosed");
+        let hl = highlight_line(&cfg, &env, "RUST_BACKTRACE=1 ls -la | grep \"unclosed");
         assert!(hl.contains("ls"));
         let _ = std::fs::remove_dir_all(&tmp);
     }

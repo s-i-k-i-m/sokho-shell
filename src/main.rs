@@ -96,7 +96,12 @@ fn main() -> ExitCode {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         set_terminal_title(&cwd);
 
-        match editor.read_line(&executor.config, executor.last_exit, executor.last_duration_ms) {
+        match editor.read_line(
+            &executor.config,
+            &executor.env,
+            executor.last_exit,
+            executor.last_duration_ms,
+        ) {
             Ok(ReadResult::Line(line)) => {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {

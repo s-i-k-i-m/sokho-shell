@@ -1,6 +1,6 @@
 //! Context-aware Tab completion for Sokho Shell.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -10,6 +10,7 @@ use crate::builtins::{BUILTIN_NAMES, POWERSHELL_VERBS};
 use crate::config::{home_dir, SokhoConfig, PROMPT_STYLES};
 use crate::icons::get_path_icon;
 use crate::theme::THEMES;
+use crate::win32::path_exists_as_file;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -41,8 +42,12 @@ impl SokhoCompleter {
         }
     }
 
-    fn path_executables(&mut self) -> &[(String, String)] {
-        let current_path = std::env::var("PATH").unwrap_or_default();
+    fn path_executables(&mut self, env: &BTreeMap<String, String>) -> &[(String, String)] {
+        let current_path = env
+            .get("PATH")
+            .or_else(|| env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v))
+            .cloned()
+            .unwrap_or_default();
         if current_path == self.cached_path && !self.cached_exes.is_empty() {
             return &self.cached_exes;
         }
@@ -54,14 +59,14 @@ impl SokhoCompleter {
             };
             for entry in entries.flatten() {
                 let p = entry.path();
-                if !p.is_file() {
+                if !path_exists_as_file(&p) {
                     continue;
                 }
                 let ext = p
                     .extension()
                     .map(|s| s.to_string_lossy().to_ascii_lowercase())
                     .unwrap_or_default();
-                if matches!(ext.as_str(), "exe" | "cmd" | "bat" | "ps1") {
+                if matches!(ext.as_str(), "exe" | "cmd" | "bat" | "ps1" | "com") {
                     if let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_string()) {
                         let low = stem.to_ascii_lowercase();
                         if seen.insert(low) {
@@ -77,7 +82,12 @@ impl SokhoCompleter {
         &self.cached_exes
     }
 
-    pub fn complete(&mut self, cfg: &SokhoConfig, before_cursor: &str) -> Vec<CompletionItem> {
+    pub fn complete(
+        &mut self,
+        cfg: &SokhoConfig,
+        env: &BTreeMap<String, String>,
+        before_cursor: &str,
+    ) -> Vec<CompletionItem> {
         let trimmed_start = before_cursor.trim_start();
         let tokens: Vec<&str> = trimmed_start.split_whitespace().collect();
         let at_new_arg = before_cursor.ends_with(' ') || tokens.is_empty();
@@ -89,7 +99,7 @@ impl SokhoCompleter {
 
         if tokens.is_empty() || (tokens.len() == 1 && !before_cursor.ends_with(' ')) {
             let word = tokens.first().copied().unwrap_or("");
-            return self.complete_commands(cfg, word);
+            return self.complete_commands(cfg, env, word);
         }
 
         let cmd = tokens[0];
@@ -191,7 +201,12 @@ impl SokhoCompleter {
         complete_paths(cur_word, false, replace_chars)
     }
 
-    fn complete_commands(&mut self, cfg: &SokhoConfig, word: &str) -> Vec<CompletionItem> {
+    fn complete_commands(
+        &mut self,
+        cfg: &SokhoConfig,
+        env: &BTreeMap<String, String>,
+        word: &str,
+    ) -> Vec<CompletionItem> {
         let replace_chars = word.chars().count();
         if word.contains('/') || word.contains('\\') || word.contains(':') {
             return complete_paths(word, false, replace_chars);
@@ -224,7 +239,7 @@ impl SokhoCompleter {
             }
         }
 
-        for (stem, ext) in self.path_executables() {
+        for (stem, ext) in self.path_executables(env) {
             if stem.to_ascii_lowercase().starts_with(&low) {
                 out.push(CompletionItem {
                     insert_text: stem.clone(),
@@ -360,15 +375,16 @@ mod tests {
     fn completes_builtins_themes_and_git() {
         let tmp = std::env::temp_dir().join(format!("sokho_comp_test_{}", std::process::id()));
         let cfg = SokhoConfig::load(Some(tmp.clone()));
+        let env = BTreeMap::new();
         let mut comp = SokhoCompleter::new();
 
-        let cmds: Vec<String> = comp.complete(&cfg, "sys").into_iter().map(|c| c.insert_text).collect();
+        let cmds: Vec<String> = comp.complete(&cfg, &env, "sys").into_iter().map(|c| c.insert_text).collect();
         assert!(cmds.contains(&"sysinfo".to_string()));
 
-        let themes: Vec<String> = comp.complete(&cfg, "theme cat").into_iter().map(|c| c.insert_text).collect();
+        let themes: Vec<String> = comp.complete(&cfg, &env, "theme cat").into_iter().map(|c| c.insert_text).collect();
         assert!(themes.contains(&"catppuccin-mocha".to_string()));
 
-        let git_subs: Vec<String> = comp.complete(&cfg, "git sta").into_iter().map(|c| c.insert_text).collect();
+        let git_subs: Vec<String> = comp.complete(&cfg, &env, "git sta").into_iter().map(|c| c.insert_text).collect();
         assert!(git_subs.contains(&"status".to_string()));
 
         let _ = fs::remove_dir_all(&tmp);

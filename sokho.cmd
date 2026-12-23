@@ -1,2 +1,6 @@
 @echo off
-"%~dp0target\release\sokho.exe" %*
+if exist "%~dp0sokho.exe" (
+    "%~dp0sokho.exe" %*
+) else (
+    "%~dp0target\release\sokho.exe" %*
+)

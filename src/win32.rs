@@ -38,6 +38,14 @@ const VK_DOWN: u16 = 0x28;
 const VK_DELETE: u16 = 0x2E;
 
 const CTRL_C_EVENT: u32 = 0;
+const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+const HKEY_CURRENT_USER: isize = -2147483647isize; // 0x80000001
+const HKEY_LOCAL_MACHINE: isize = -2147483646isize; // 0x80000002
+const KEY_READ: u32 = 0x20019;
+const REG_SZ: u32 = 1;
+const REG_EXPAND_SZ: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -170,6 +178,29 @@ extern "system" {
     fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
     fn FileTimeToLocalFileTime(lp_file_time: *const FileTime, lp_local_file_time: *mut FileTime) -> i32;
     fn FileTimeToSystemTime(lp_file_time: *const FileTime, lp_system_time: *mut SystemTimeWin) -> i32;
+    fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExW(
+        h_key: isize,
+        lp_sub_key: *const u16,
+        ul_options: u32,
+        sam_desired: u32,
+        phk_result: *mut isize,
+    ) -> i32;
+    fn RegEnumValueW(
+        h_key: isize,
+        dw_index: u32,
+        lp_value_name: *mut u16,
+        lpcch_value_name: *mut u32,
+        lp_reserved: *mut u32,
+        lp_type: *mut u32,
+        lp_data: *mut u8,
+        lpcb_data: *mut u32,
+    ) -> i32;
+    fn RegCloseKey(h_key: isize) -> i32;
 }
 
 #[link(name = "ntdll")]
@@ -511,4 +542,104 @@ pub fn windows_version_string() -> String {
         }
     }
     "Windows (x64)".to_string()
+}
+
+/// Check if `path` exists as a regular file or Windows App Execution Alias reparse point.
+pub fn path_exists_as_file(path: &Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+    wide.push(0);
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+}
+
+fn read_reg_env_key(root: isize, subkey: &str) -> Vec<(String, String)> {
+    let mut sub_wide: Vec<u16> = subkey.encode_utf16().collect();
+    sub_wide.push(0);
+    let mut hkey: isize = 0;
+    if unsafe { RegOpenKeyExW(root, sub_wide.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+        return Vec::new();
+    }
+
+    let mut pairs = Vec::new();
+    let mut idx = 0u32;
+    loop {
+        let mut name_buf = vec![0u16; 512];
+        let mut name_len = name_buf.len() as u32;
+        let mut val_type = 0u32;
+        let mut data_buf = vec![0u8; 32768];
+        let mut data_len = data_buf.len() as u32;
+
+        let rc = unsafe {
+            RegEnumValueW(
+                hkey,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                &mut val_type,
+                data_buf.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        if rc != 0 {
+            break;
+        }
+        idx += 1;
+
+        if val_type == REG_SZ || val_type == REG_EXPAND_SZ {
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let u16_len = (data_len as usize) / 2;
+            let words: Vec<u16> = data_buf[..u16_len * 2]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&w| w != 0)
+                .collect();
+            let val = String::from_utf16_lossy(&words);
+            pairs.push((name, val));
+        }
+    }
+
+    unsafe { RegCloseKey(hkey) };
+    pairs
+}
+
+/// Read current Machine and User environment variables from the Windows Registry.
+///
+/// Returns `(merged_vars, merged_path)` with Machine PATH followed by User PATH.
+pub fn read_registry_env() -> (Vec<(String, String)>, Option<String>) {
+    let sys_vars = read_reg_env_key(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+    );
+    let user_vars = read_reg_env_key(HKEY_CURRENT_USER, "Environment");
+
+    let mut sys_path = String::new();
+    let mut user_path = String::new();
+    let mut merged = Vec::new();
+
+    for (k, v) in sys_vars {
+        if k.eq_ignore_ascii_case("PATH") {
+            sys_path = v;
+        } else {
+            merged.push((k, v));
+        }
+    }
+    for (k, v) in user_vars {
+        if k.eq_ignore_ascii_case("PATH") {
+            user_path = v;
+        } else {
+            merged.push((k, v));
+        }
+    }
+
+    let combined_path = match (sys_path.is_empty(), user_path.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(sys_path),
+        (true, false) => Some(user_path),
+        (false, false) => Some(format!("{};{}", sys_path.trim_end_matches(';'), user_path)),
+    };
+    (merged, combined_path)
 }

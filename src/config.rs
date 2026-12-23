@@ -304,7 +304,7 @@ enum JsonVal {
 }
 
 fn parse_json(src: &str) -> Result<JsonVal, ()> {
-    let chars: Vec<char> = src.chars().collect();
+    let chars: Vec<char> = src.trim_start_matches('\u{feff}').chars().collect();
     let mut idx = 0;
     parse_val(&chars, &mut idx)
 }

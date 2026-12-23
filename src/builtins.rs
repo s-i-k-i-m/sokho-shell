@@ -10,8 +10,8 @@ use crate::config::{clean_verbatim_path, home_dir, SokhoConfig, PROMPT_STYLES};
 use crate::icons::get_path_icon;
 use crate::theme::{visible_width, ThemePalette, RESET, THEMES};
 use crate::win32::{
-    console_size, cpu_load_percent, disk_info, format_system_time, memory_info, uptime_hm,
-    windows_version_string,
+    console_size, cpu_load_percent, disk_info, format_system_time, memory_info,
+    path_exists_as_file, read_registry_env, uptime_hm, windows_version_string,
 };
 
 pub const APP_NAME: &str = "Sokho Shell";
@@ -19,9 +19,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const BUILTIN_NAMES: &[&str] = &[
     "help", "clear", "cls", "pwd", "cd", "..", "...", "....", "z", "ls", "dir", "tree", "cat",
-    "head", "tail", "mkdir", "mkcd", "touch", "rm", "cp", "mv", "grep", "find", "which", "echo",
-    "env", "export", "set", "unset", "alias", "unalias", "history", "theme", "sysinfo", "neofetch",
-    "ps", "reload", "exit", "quit",
+    "type", "head", "tail", "mkdir", "md", "mkcd", "touch", "rm", "del", "rd", "rmdir", "cp",
+    "copy", "mv", "ren", "rename", "grep", "find", "which", "echo", "env", "export", "set",
+    "unset", "alias", "unalias", "history", "theme", "sysinfo", "neofetch", "ps", "activate",
+    "deactivate", "source", ".", "refresh-env", "refreshenv", "reload", "exit", "quit",
 ];
 
 pub const POWERSHELL_VERBS: &[&str] = &[
@@ -31,7 +32,7 @@ pub const POWERSHELL_VERBS: &[&str] = &[
     "show", "split", "join", "copy", "move", "rename",
 ];
 
-const CMD_INTERNALS: &[&str] = &["assoc", "ftype", "mklink", "start", "ver", "vol", "title"];
+const CMD_INTERNALS: &[&str] = &["assoc", "date", "ftype", "mklink", "pause", "start", "time", "ver", "vol", "title"];
 
 pub struct ExecContext<'a> {
     pub config: &'a mut SokhoConfig,
@@ -117,14 +118,20 @@ pub fn run_builtin(ctx: &mut ExecContext<'_>, name: &str, args: &[String]) -> i3
         "ls" | "dir" => cmd_ls(ctx, args),
         "tree" => cmd_tree(ctx, args),
         "cat" => cmd_cat(ctx, args),
+        "type" => cmd_type(ctx, args),
         "head" => cmd_slice(ctx, args, false),
         "tail" => cmd_slice(ctx, args, true),
-        "mkdir" => cmd_mkdir(ctx, args),
+        "mkdir" | "md" => cmd_mkdir(ctx, args),
         "mkcd" => cmd_mkcd(ctx, args),
         "touch" => cmd_touch(ctx, args),
-        "rm" => cmd_rm(ctx, args),
-        "cp" => cmd_cp(ctx, args),
-        "mv" => cmd_mv(ctx, args),
+        "rm" | "del" => cmd_rm(ctx, args),
+        "rd" | "rmdir" => {
+            let mut forwarded = vec!["-r".to_string()];
+            forwarded.extend(args.iter().cloned());
+            cmd_rm(ctx, &forwarded)
+        }
+        "cp" | "copy" => cmd_cp(ctx, args),
+        "mv" | "ren" | "rename" => cmd_mv(ctx, args),
         "grep" => cmd_grep(ctx, args),
         "find" => cmd_find(ctx, args),
         "which" => cmd_which(ctx, args),
@@ -138,6 +145,9 @@ pub fn run_builtin(ctx: &mut ExecContext<'_>, name: &str, args: &[String]) -> i3
         "theme" => cmd_theme(ctx, args),
         "sysinfo" | "neofetch" => cmd_sysinfo(ctx),
         "ps" => cmd_ps(ctx, args),
+        "activate" => cmd_activate(ctx, args),
+        "deactivate" => cmd_deactivate(ctx),
+        "refresh-env" | "refreshenv" => cmd_refresh_env(ctx),
         "reload" => cmd_reload(ctx),
         "exit" | "quit" => cmd_exit(ctx, args),
         _ => {
@@ -1072,6 +1082,15 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn cmd_find(ctx: &mut ExecContext<'_>, args: &[String]) -> i32 {
+    // Support Windows-style `cmd | find "text"` when piped with a search pattern.
+    if !ctx.stdin_text.is_empty()
+        && args.len() == 1
+        && !args[0].starts_with('-')
+        && !expand_user_path(&args[0]).exists()
+    {
+        return cmd_grep(ctx, &["-i".to_string(), args[0].clone()]);
+    }
+
     let mut start_dir = ".".to_string();
     let mut name_pat: Option<String> = None;
     let mut only_type: Option<String> = None;
@@ -1142,23 +1161,88 @@ fn cmd_find(ctx: &mut ExecContext<'_>, args: &[String]) -> i32 {
     0
 }
 
-pub fn which_executable(cmd: &str, path_env: &str) -> Option<PathBuf> {
-    let direct = expand_user_path(cmd);
-    if (cmd.contains('\\') || cmd.contains('/') || cmd.contains(':')) && direct.is_file() {
-        return Some(direct);
+fn candidate_extensions(env: &BTreeMap<String, String>, include_scripts: bool) -> Vec<String> {
+    let mut exts: Vec<String> = vec![
+        ".exe".into(),
+        ".cmd".into(),
+        ".bat".into(),
+        ".ps1".into(),
+        ".com".into(),
+    ];
+    if let Some(pathext) = env.get("PATHEXT").or_else(|| {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT"))
+            .map(|(_, v)| v)
+    }) {
+        for raw in pathext.split(';') {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.starts_with('.') && !exts.contains(&trimmed) {
+                exts.push(trimmed);
+            }
+        }
     }
+    if include_scripts {
+        for extra in [".py", ".sh"] {
+            if !exts.iter().any(|e| e == extra) {
+                exts.push(extra.to_string());
+            }
+        }
+    }
+    exts
+}
+
+pub fn which_executable(cmd: &str, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let direct = expand_user_path(cmd);
+    let is_path_qualified = cmd.contains('\\') || cmd.contains('/') || cmd.contains(':');
+    if is_path_qualified {
+        if path_exists_as_file(&direct) {
+            return Some(direct);
+        }
+        if direct.extension().is_none() {
+            for ext in candidate_extensions(env, true) {
+                let cand = PathBuf::from(format!("{}{}", direct.to_string_lossy(), ext));
+                if path_exists_as_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        return None;
+    }
+
+    let path_env = env
+        .get("PATH")
+        .or_else(|| env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v))
+        .map(String::as_str)
+        .unwrap_or("");
+
     let has_ext = Path::new(cmd).extension().is_some();
-    let exts: &[&str] = if has_ext { &[""] } else { &[".exe", ".cmd", ".bat", ".ps1", ".com"] };
+    let exts = if has_ext {
+        vec![String::new()]
+    } else {
+        candidate_extensions(env, false)
+    };
 
     for folder in std::env::split_paths(path_env) {
-        for ext in exts {
+        for ext in &exts {
             let cand = folder.join(format!("{}{}", cmd, ext));
-            if cand.is_file() {
+            if path_exists_as_file(&cand) {
                 return Some(cand);
             }
         }
     }
     None
+}
+
+fn cmd_type(ctx: &mut ExecContext<'_>, args: &[String]) -> i32 {
+    if args.is_empty() {
+        ctx.print_err(&ctx.pal().yellow.paint("type: missing operand"));
+        return 1;
+    }
+    let first = expand_user_path(&args[0]);
+    if first.is_file() {
+        return cmd_cat(ctx, args);
+    }
+    cmd_which(ctx, args)
 }
 
 fn cmd_which(ctx: &mut ExecContext<'_>, args: &[String]) -> i32 {
@@ -1169,7 +1253,6 @@ fn cmd_which(ctx: &mut ExecContext<'_>, args: &[String]) -> i32 {
     }
     let pal = ctx.pal();
     let mut exit_code = 0;
-    let path_env = ctx.env.get("PATH").cloned().unwrap_or_default();
     for name in args {
         if let Some(val) = ctx.config.aliases.get(name) {
             ctx.print_out(&format!("{}: aliased to {}", pal.mauve.paint(name), pal.green.paint(&format!("'{}'", val))));
@@ -1177,7 +1260,7 @@ fn cmd_which(ctx: &mut ExecContext<'_>, args: &[String]) -> i32 {
             ctx.print_out(&format!("{}: Sokho Shell built-in", pal.blue.paint(name)));
         } else if is_powershell_cmdlet(name) {
             ctx.print_out(&format!("{}: PowerShell cmdlet (delegated)", pal.sapphire.paint(name)));
-        } else if let Some(found) = which_executable(name, &path_env) {
+        } else if let Some(found) = which_executable(name, ctx.env) {
             ctx.print_out(&pal.green.paint(&found.display().to_string()));
         } else {
             ctx.print_err(&pal.red.paint(&format!("{} not found", name)));
@@ -1521,6 +1604,169 @@ fn cmd_clear(ctx: &mut ExecContext<'_>) -> i32 {
     0
 }
 
+pub fn activate_venv_in_env(target: Option<&str>, env: &mut BTreeMap<String, String>) -> Result<String, String> {
+    let raw_dir = match target {
+        Some(t) => {
+            let p = expand_user_path(t);
+            let low = p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            if matches!(low.as_str(), "activate" | "activate.bat" | "activate.ps1") {
+                p.parent()
+                    .and_then(|par| par.parent())
+                    .map(Path::to_path_buf)
+                    .unwrap_or(p)
+            } else {
+                p
+            }
+        }
+        None => [".venv", "venv", "env"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.join("Scripts").is_dir() || p.join("bin").is_dir())
+            .ok_or_else(|| "No .venv/venv/env directory found here. Pass path: activate <dir>".to_string())?,
+    };
+
+    let venv_root = fs::canonicalize(&raw_dir)
+        .map(clean_verbatim_path)
+        .unwrap_or(raw_dir);
+    let scripts_dir = if venv_root.join("Scripts").is_dir() {
+        venv_root.join("Scripts")
+    } else if venv_root.join("bin").is_dir() {
+        venv_root.join("bin")
+    } else {
+        return Err(format!("'{}' is not a Python virtual environment", venv_root.display()));
+    };
+
+    if !env.contains_key("_SOKHO_OLD_PATH") {
+        let cur = env.get("PATH").cloned().unwrap_or_default();
+        env.insert("_SOKHO_OLD_PATH".into(), cur);
+    }
+    let base_path = env.get("_SOKHO_OLD_PATH").cloned().unwrap_or_default();
+    env.insert("PATH".into(), format!("{};{}", scripts_dir.display(), base_path));
+    env.insert("VIRTUAL_ENV".into(), venv_root.display().to_string());
+    env.remove("CONDA_DEFAULT_ENV");
+    env.remove("CONDA_PREFIX");
+    env.remove("PYTHONHOME");
+
+    let name = venv_root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "venv".into());
+    Ok(name)
+}
+
+pub fn deactivate_in_env(env: &mut BTreeMap<String, String>) -> bool {
+    let had_env = env.contains_key("VIRTUAL_ENV")
+        || env.contains_key("CONDA_DEFAULT_ENV")
+        || env.contains_key("_SOKHO_OLD_PATH");
+    if let Some(old_path) = env.remove("_SOKHO_OLD_PATH") {
+        env.insert("PATH".into(), old_path);
+    }
+    env.remove("VIRTUAL_ENV");
+    env.remove("CONDA_DEFAULT_ENV");
+    env.remove("CONDA_PREFIX");
+    had_env
+}
+
+pub fn activate_conda_in_env(target: Option<&str>, env: &mut BTreeMap<String, String>) -> Result<String, String> {
+    let conda_root = env
+        .get("CONDA_EXE")
+        .map(PathBuf::from)
+        .or_else(|| which_executable("conda", env))
+        .and_then(|exe| exe.parent().and_then(|p| p.parent()).map(Path::to_path_buf))
+        .or_else(|| {
+            ["anaconda3", "miniconda3", "miniforge3", "mambaforge"]
+                .iter()
+                .map(|d| home_dir().join(d))
+                .find(|p| p.is_dir())
+        })
+        .ok_or_else(|| "Could not locate Conda installation".to_string())?;
+
+    let (env_name, prefix): (String, PathBuf) = match target {
+        None | Some("base") => ("base".into(), conda_root.clone()),
+        Some(spec) => {
+            let as_path = expand_user_path(spec);
+            if as_path.is_dir() {
+                let n = as_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| spec.to_string());
+                (n, as_path)
+            } else {
+                let candidate = conda_root.join("envs").join(spec);
+                if !candidate.is_dir() {
+                    return Err(format!("Conda environment '{}' not found under {}", spec, conda_root.display()));
+                }
+                (spec.to_string(), candidate)
+            }
+        }
+    };
+
+    if !env.contains_key("_SOKHO_OLD_PATH") {
+        let cur = env.get("PATH").cloned().unwrap_or_default();
+        env.insert("_SOKHO_OLD_PATH".into(), cur);
+    }
+    let base_path = env.get("_SOKHO_OLD_PATH").cloned().unwrap_or_default();
+    let additions = [
+        prefix.clone(),
+        prefix.join("Library").join("mingw-w64").join("bin"),
+        prefix.join("Library").join("usr").join("bin"),
+        prefix.join("Library").join("bin"),
+        prefix.join("Scripts"),
+    ];
+    let prefix_str = additions
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(";");
+    env.insert("PATH".into(), format!("{};{}", prefix_str, base_path));
+    env.insert("CONDA_DEFAULT_ENV".into(), env_name.clone());
+    env.insert("CONDA_PREFIX".into(), prefix.display().to_string());
+    env.remove("VIRTUAL_ENV");
+    Ok(env_name)
+}
+
+fn cmd_activate(ctx: &mut ExecContext<'_>, args: &[String]) -> i32 {
+    let target = args.first().map(String::as_str);
+    match activate_venv_in_env(target, ctx.env) {
+        Ok(name) => {
+            ctx.print_out(&ctx.pal().green.paint(&format!("Activated Python venv '{}'.", name)));
+            0
+        }
+        Err(err) => {
+            ctx.print_err(&ctx.pal().red.paint(&format!("activate: {}", err)));
+            1
+        }
+    }
+}
+
+fn cmd_deactivate(ctx: &mut ExecContext<'_>) -> i32 {
+    if deactivate_in_env(ctx.env) {
+        ctx.print_out(&ctx.pal().subtext.paint("Deactivated virtual environment."));
+    }
+    0
+}
+
+fn cmd_refresh_env(ctx: &mut ExecContext<'_>) -> i32 {
+    let (vars, reg_path) = read_registry_env();
+    for (k, v) in vars {
+        let expanded = crate::parser::expand_vars(&v, ctx.env, 0);
+        ctx.env.insert(k, expanded);
+    }
+    if let Some(new_path) = reg_path {
+        let expanded = crate::parser::expand_vars(&new_path, ctx.env, 0);
+        let final_path = if let Some(venv) = ctx.env.get("VIRTUAL_ENV") {
+            let scripts = Path::new(venv).join("Scripts");
+            ctx.env.insert("_SOKHO_OLD_PATH".into(), expanded.clone());
+            format!("{};{}", scripts.display(), expanded)
+        } else {
+            expanded
+        };
+        ctx.env.insert("PATH".into(), final_path);
+    }
+    ctx.print_out(&ctx.pal().green.paint("Refreshed PATH and environment variables from Windows Registry."));
+    0
+}
+
 fn cmd_reload(ctx: &mut ExecContext<'_>) -> i32 {
     let fresh = SokhoConfig::load(Some(ctx.config.home.clone()));
     ctx.config.theme = fresh.theme;
@@ -1528,6 +1774,7 @@ fn cmd_reload(ctx: &mut ExecContext<'_>) -> i32 {
     ctx.config.show_banner = fresh.show_banner;
     ctx.config.aliases = fresh.aliases;
     ctx.config.frecency = fresh.frecency;
+    let _ = cmd_refresh_env(ctx);
     let msg = format!("Reloaded config from {}", ctx.config.config_path().display());
     ctx.print_out(&ctx.pal().green.paint(&msg));
     0
@@ -1547,11 +1794,14 @@ fn cmd_help(ctx: &mut ExecContext<'_>) -> i32 {
         ("ls / ll / la", "Iconized directory listing (-l long, -a hidden, -s size, -r reverse)"),
         ("tree [-L N] [-a]", "Colored directory tree with Nerd Font icons"),
         ("cd / .. / ... / z", "Navigate folders; `cd -` goes back; `z <term>` jumps via frecency"),
-        ("cat / head / tail", "Highlighted file viewer (`cat -n` shows line numbers)"),
+        ("cat / type / head", "Highlighted file viewer (`type` views file or identifies command)"),
         ("grep [-irn] pat [p]", "Search text across files or piped stdin"),
-        ("find [dir] [-name]", "Fast recursive search skipping .git/node_modules/target"),
+        ("find [dir] [-name]", "Search files/dirs, or filter piped stdin (`ipconfig | find IPv4`)"),
         ("mkcd / mkdir / touch", "Create directories or empty files"),
-        ("cp / mv / rm [-r]", "Copy, move, or remove files and folders"),
+        ("cp / mv / rm [-r]", "Copy, move, or remove files and folders (plus copy/del/ren/md/rd)"),
+        ("activate / deactivate", "Activate Python venv or Conda (`conda activate`) inside Sokho Shell"),
+        ("source / . <file>", "Load `.env` variables, activate venv, or run `.sokho` scripts"),
+        ("refresh-env / reload", "Reload ~/.sokho/config.json and refresh PATH from Windows Registry"),
         ("which <cmd>", "Identify builtin, alias, PowerShell cmdlet, or PATH executable"),
         ("env / export / unset", "Inspect or update environment variables"),
         ("alias / unalias", "Create or remove persistent shortcuts"),
